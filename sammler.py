@@ -8,6 +8,7 @@ Zugangsdaten kommen aus der Umgebung; in diesem Skript steht nichts davon.
 
 Aufruf:
   python3 sammler.py           Staffellauf (holt neue Stände, sammelt weiter bis zur Übergabe an den nächsten Lauf)
+  python3 sammler.py anstossen startet einen Sammel-Lauf, wenn keiner wartet (Ende des Wochenlaufs)
   python3 sammler.py woche     Wochenlauf: Wörterbuch zusammenfassen, Wochenarchiv, Ringpuffer
 
 Umgebung:
@@ -38,7 +39,7 @@ from email.utils import parsedate_to_datetime
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-VERSION = "0.1.2"
+VERSION = "0.1.4"
 KENNUNG = b"FMD1"
 SPALTEN = ["item", "variante", "min", "markt", "s100", "s1000", "menge", "angebote", "neu", "neu_menge", "kurz"]
 STAFFEL = ["s10000", "st5", "st10", "st25"]
@@ -419,21 +420,66 @@ def stand_von(z):
         return None
 
 
-def nachfolger_wartet():
-    """Wartet bei GitHub schon ein weiterer Lauf (dieser Zeitplan oder der Wochenlauf)? Dann übergibt dieser Lauf.
-    Ohne Zugriff (lokal, fehlende Berechtigung, Störung) gilt: nein."""
+def _gh_kopf(token):
+    return {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+
+
+def wartende_laeufe():
+    """Läufe, die bei GitHub gerade warten (Zeitplan, Wochenlauf oder angestoßen), ohne den eigenen.
+    Ohne Zugriff (lokal, fehlende Berechtigung, Störung): None."""
     token, repo = os.environ.get("GH_TOKEN", ""), os.environ.get("REPO", "")
     if not token or repo.count("/") != 1:
-        return False
+        return None
     eigen = os.environ.get("GITHUB_RUN_ID", "")
-    r = hole(f"{GH_API}/repos/{repo}/actions/runs?per_page=20", None,
-             {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
-             versuche=1, timeout=30)
+    r = hole(f"{GH_API}/repos/{repo}/actions/runs?per_page=20", None, _gh_kopf(token), versuche=1, timeout=30)
     d = r.json() if r.status == 200 else None
     if not isinstance(d, dict):
-        return False
-    return any(str(x.get("id")) != eigen and x.get("status") in ("queued", "pending", "waiting", "requested")
-               for x in d.get("workflow_runs") or [])
+        return None
+    return [x for x in d.get("workflow_runs") or []
+            if str(x.get("id")) != eigen and x.get("status") in ("queued", "pending", "waiting", "requested")]
+
+
+def nachfolger_wartet():
+    """Wartet bei GitHub schon ein weiterer Lauf? Dann übergibt dieser Lauf."""
+    return bool(wartende_laeufe())
+
+
+def anstossen(frueh=False):
+    """Startet selbst einen neuen Sammel-Lauf, wenn keiner wartet, und prüft, ob er wirklich da ist.
+    GitHub löst geplante Starts teils nur alle paar Stunden aus, selbst angestoßene dagegen sofort.
+    frueh=True (letzter Schritt von lauf.yml): War der Lauf ungewöhnlich kurz, erst abwarten, damit eine
+    dauerhafte Störung nicht zu Starts im Minutentakt führt."""
+    token, repo = os.environ.get("GH_TOKEN", ""), os.environ.get("REPO", "")
+    if not token or repo.count("/") != 1:
+        return 0
+    pause = float(os.environ.get("FM_ANSTOSS_S") or 10)
+    if frueh and not wartende_laeufe():
+        try:
+            rest = float(os.environ.get("FM_MIN_MIN") or 15) * 60 - (time.time() - float(os.environ["FM_START"]))
+        except (KeyError, ValueError):
+            rest = 0
+        if rest > 0:
+            sag(f"Anstoßen: Der Lauf war sehr kurz - warte noch {rest / 60:.0f} Minuten.")
+            time.sleep(rest)
+    zweig = os.environ.get("GITHUB_REF_NAME") or "main"
+    status = 0
+    for v in range(5):
+        if wartende_laeufe():                  # ein wartender Lauf übernimmt; ein zweiter würde ihn bei GitHub verdrängen
+            sag("Anstoßen: nächster Sammel-Lauf gestartet." if status in (200, 204) else "Anstoßen: Ein Lauf wartet schon - nicht nötig.")
+            return 0
+        if status not in (200, 204) or v == 3:
+            r = hole(f"{GH_API}/repos/{repo}/actions/workflows/lauf.yml/dispatches", None,
+                     {**_gh_kopf(token), "Content-Type": "application/json"}, "POST", json.dumps({"ref": zweig}).encode(), versuche=2, timeout=30)
+            status = r.status
+            if status in (401, 403, 404, 422):
+                sag(f"Anstoßen: FEHLER - GitHub lehnt den Start ab (Status {status}). In lauf.yml und woche.yml muss 'actions: write' stehen.")
+                return 1
+        time.sleep(pause * (v + 1))
+    if status in (200, 204):
+        sag("Anstoßen: Start angefordert, der neue Lauf ist aber noch nicht zu sehen.")
+        return 0
+    sag(f"Anstoßen: FEHLER - nicht möglich (Status {status}). Der Zeitplan übernimmt.")
+    return 1
 
 
 def ablegen():
@@ -467,6 +513,7 @@ def lauf():
     Nach jedem Stand werden die Daten abgelegt. Der Lauf endet, sobald bei GitHub der nächste Lauf wartet
     (Übergabe), oder nach FM_MAX_MIN Minuten. So entstehen keine Lücken, auch wenn GitHub die Läufe
     nur alle paar Stunden startet."""
+    sag(f"Sammler {VERSION}")
     kennung, geheim = os.environ.get("FM_ID", "").strip(), os.environ.get("FM_GEHEIM", "").strip()
     if not kennung or not geheim:
         raise SystemExit("FM_ID oder FM_GEHEIM fehlt.")
@@ -552,6 +599,7 @@ def lauf():
         if time.time() + (ziel - jetzt).total_seconds() + vorwach > hart:
             ende = (f"Nächster Stand gegen {ziel.strftime('%H:%M')} UTC liegt nach der Höchstdauer von {max_min:.0f} Minuten "
                     "- das übernimmt der nächste Lauf.")
+            anstossen()
             break
         sag(f"Warte auf den Stand gegen {ziel.strftime('%H:%M')} UTC (Nachfrage alle {takt:.0f} s) ...")
         while True:                                              # Wartezeit: regelmäßig nach einem Nachfolger sehen
@@ -578,7 +626,7 @@ def lauf():
                 for k in offen:
                     sag(f"Quelle {k}: Stand gegen {ziel.strftime('%H:%M')} UTC kam nicht in diesem Lauf")
                 break
-            if utc_jetzt() > ziel + nachlauf and nachfolger_wartet():       # Stand verspätet: der Nachfolger fragt weiter
+            if nachfolger_wartet():                                        # der Nachfolger fragt sofort weiter
                 ende = "Der nächste Lauf wartet schon - Übergabe."
                 break
             time.sleep(takt)
@@ -757,4 +805,5 @@ def anker_sicherstellen():
 
 
 if __name__ == "__main__":
-    sys.exit(woche() if sys.argv[1:2] == ["woche"] else lauf())
+    befehl = sys.argv[1:2]
+    sys.exit(woche() if befehl == ["woche"] else anstossen(frueh="FM_START" in os.environ) if befehl == ["anstossen"] else lauf())
