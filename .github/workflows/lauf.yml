@@ -7,7 +7,7 @@ on:
 
 permissions:
   contents: write
-  actions: read
+  actions: write
 
 concurrency:
   group: lauf
@@ -23,6 +23,7 @@ jobs:
     steps:
       - name: holen
         run: |
+          echo "FM_START=$(date +%s)" >> "$GITHUB_ENV"
           git clone -q --depth 1 --filter=blob:none --no-checkout "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" .
           git sparse-checkout set v
           git checkout -q
@@ -63,3 +64,7 @@ jobs:
             git pull -q --rebase || true
           done
           exit 1
+
+      - name: anstossen
+        if: ${{ !cancelled() }}
+        run: ${PY:-python3} sammler.py anstossen
